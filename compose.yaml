@@ -1,16 +1,27 @@
 services:
   media-manager:
-    build: .
+    build:
+      context: .
     container_name: media-manager
     restart: unless-stopped
+    init: true
+
     ports:
       - "9999:8080"
+
     environment:
       DB_PATH: /data/media.sqlite3
       MEDIA_ROOTS: "/media/古典发烧天碟:/media/音乐库:/media/Hifi:/media/DTS音乐"
+
     volumes:
       - ./data:/data
       - /share/CACHEDEV1_DATA/古典发烧天碟:/media/古典发烧天碟:ro
       - /share/CACHEDEV1_DATA/音乐库:/media/音乐库:ro
       - /share/CACHEDEV2_DATA/Hifi:/media/Hifi:ro
       - /share/CACHEDEV2_DATA/DTS音乐:/media/DTS音乐:ro
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
