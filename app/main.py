@@ -44,6 +44,8 @@ EXCLUDED_DIR_NAMES = {name.lower() for name in EXCLUDED_DIR_NAMES}
 app = FastAPI(title="Media Manager", version="0.1.0")
 scan_lock = threading.Lock()
 metadata_lock = threading.Lock()
+metadata_resume_event = threading.Event()
+metadata_resume_event.set()
 cue_lock = threading.Lock()
 
 
@@ -590,333 +592,202 @@ def _tag_text(tags, keys):
 
 
 def _extract_music_tags(path):
-    """
-    Read embedded audio tags using Mutagen.
-    This function never modifies the original music file.
-    """
+    """Read format-specific raw tags and normalized tags without modifying the file."""
     from mutagen import File as MutagenFile
-    from mutagen.apev2 import APETextValue
 
-    # 兼容旧式 APE 标签编码
-    def tolerant_ape_parse(self, data):
-        try:
-            self.value = data.decode("utf-8")
-        except UnicodeDecodeError:
-            try:
-                self.value = data.decode("gb18030")
-            except UnicodeDecodeError:
-                self.value = data.decode("latin-1")
-
-    APETextValue._parse = tolerant_ape_parse
-
-    audio = MutagenFile(str(path), easy=True)
-
-    if audio is None:
+    raw_audio = MutagenFile(str(path), easy=False)
+    if raw_audio is None:
         return None
-
-    tags = audio.tags or {}
-
-    raw = {}
-
-    for key in tags.keys():
-        value = tags.get(key)
-
+    easy_audio = MutagenFile(str(path), easy=True)
+    easy_tags = (easy_audio.tags or {}) if easy_audio is not None else {}
+    source_tags = raw_audio.tags or {}
+    raw_tags = {}
+    for key in source_tags.keys():
+        value = source_tags.get(key)
         if isinstance(value, (list, tuple)):
-            raw[str(key)] = [
-                str(x)[:2000] for x in value[:20]
-            ]
+            raw_tags[str(key)] = [str(item)[:4000] for item in value[:100]]
         else:
-            raw[str(key)] = str(value)[:2000]
+            raw_tags[str(key)] = str(value)[:4000]
 
     return {
-        "title": _tag_text(tags, ["title"]),
-        "artist": _tag_text(tags, ["artist"]),
-        "album": _tag_text(tags, ["album"]),
-        "album_artist": _tag_text(
-            tags, ["albumartist", "album artist", "album_artist"]
-        ),
-        "date": _tag_text(
-            tags, ["date", "originaldate", "year"]
-        ),
-        "genre": _tag_text(tags, ["genre"]),
-        "track_number": _tag_text(
-            tags, ["tracknumber", "track"]
-        ),
-        "disc_number": _tag_text(
-            tags, ["discnumber", "disc"]
-        ),
-        "composer": _tag_text(tags, ["composer"]),
-        "comment": _tag_text(
-            tags, ["comment", "description"]
-        ),
-        "raw_json": json.dumps(raw, ensure_ascii=False),
+        "title": _tag_text(easy_tags, ["title"]),
+        "artist": _tag_text(easy_tags, ["artist"]),
+        "album": _tag_text(easy_tags, ["album"]),
+        "album_artist": _tag_text(easy_tags, ["albumartist", "album artist", "album_artist"]),
+        "date": _tag_text(easy_tags, ["date", "originaldate", "year"]),
+        "genre": _tag_text(easy_tags, ["genre"]),
+        "track_number": _tag_text(easy_tags, ["tracknumber", "track"]),
+        "disc_number": _tag_text(easy_tags, ["discnumber", "disc"]),
+        "composer": _tag_text(easy_tags, ["composer"]),
+        "comment": _tag_text(easy_tags, ["comment", "description"]),
+        "raw_json": json.dumps({
+            "tag_format": type(source_tags).__name__,
+            "tags": raw_tags
+        }, ensure_ascii=False)
     }
 
 
-def run_metadata_scan(limit=100):
-    """Extract embedded tags from up to `limit` unprocessed music files."""
+def _metadata_pause_checkpoint(job_id):
+    """Wait between files when a pause has been requested."""
+    if metadata_resume_event.is_set():
+        return
+    with db() as c:
+        c.execute(
+            "UPDATE metadata_jobs SET status='paused',message='任务已暂停，等待继续' WHERE id=?",
+            (job_id,)
+        )
+    while not metadata_resume_event.wait(timeout=1):
+        pass
+    with db() as c:
+        c.execute(
+            "UPDATE metadata_jobs SET status='running',message='任务已恢复' WHERE id=?",
+            (job_id,)
+        )
 
+
+def run_metadata_scan(limit=20, file_ids=None):
+    """Process a stable candidate snapshot; retry only the supplied file IDs."""
     if not metadata_lock.acquire(blocking=False):
         return
 
     job_id = str(uuid.uuid4())
     started = datetime.now(timezone.utc).isoformat()
-
-    processed = 0
-    extracted = 0
-    missing_basic = 0
-    errors = 0
-
-    last_update = time.monotonic()
+    processed = extracted = missing_basic = errors = 0
     current_path = "准备读取音乐标签"
 
     try:
         with db() as c:
             exclusion_sql, exclusion_args = _metadata_exclusion_sql("f.path")
-            rows = c.execute(
-                f"""
-                SELECT f.id, f.path
-                FROM media_files f
-                LEFT JOIN music_metadata m ON m.file_id = f.id
-                LEFT JOIN metadata_failures mf ON mf.file_id = f.id
-                WHERE f.media_type = 'music'
-                  AND f.status = 'online'
-                  AND m.file_id IS NULL
-                  AND mf.file_id IS NULL
-                  AND {exclusion_sql}
-                ORDER BY f.id
-                LIMIT ?
-                """,
-                (*exclusion_args, limit)
-            ).fetchall()
+            if file_ids is not None:
+                ids = list(dict.fromkeys(int(value) for value in file_ids))
+                if ids:
+                    placeholders = ",".join("?" for _ in ids)
+                    rows = c.execute(
+                        f"""SELECT f.id,f.path FROM media_files f
+                            WHERE f.id IN ({placeholders})
+                              AND f.media_type='music' AND f.status='online'
+                              AND {exclusion_sql}
+                            ORDER BY f.id""",
+                        (*ids, *exclusion_args)
+                    ).fetchall()
+                else:
+                    rows = []
+            else:
+                rows = c.execute(
+                    f"""SELECT f.id,f.path FROM media_files f
+                        LEFT JOIN music_metadata m ON m.file_id=f.id
+                        LEFT JOIN metadata_failures mf ON mf.file_id=f.id
+                        WHERE f.media_type='music' AND f.status='online'
+                          AND m.file_id IS NULL AND mf.file_id IS NULL
+                          AND {exclusion_sql}
+                        ORDER BY f.id LIMIT ?""",
+                    (*exclusion_args, max(1, min(int(limit), 20)))
+                ).fetchall()
 
             total = len(rows)
-
             c.execute(
-                """
-                INSERT INTO metadata_jobs
-                (id, started_at, status, total, current_path, message)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    job_id,
-                    started,
-                    "running",
-                    total,
-                    current_path,
-                    "只读提取内嵌音乐标签"
-                )
+                """INSERT INTO metadata_jobs
+                   (id,started_at,status,total,current_path,message)
+                   VALUES(?,?,?,?,?,?)""",
+                (job_id, started, "running", total, current_path,
+                 "只读提取标签；每批最多20首，降低 NAS 负载")
             )
 
         for row in rows:
+            _metadata_pause_checkpoint(job_id)
             path = Path(row["path"])
             current_path = str(path)
-
             try:
                 if not path.is_file():
-                    raise FileNotFoundError(
-                        "文件不存在或不可访问"
+                    raise FileNotFoundError("文件不存在或不可访问")
+                tags = _extract_music_tags(path)
+                if tags is None:
+                    tags = {key: None for key in (
+                        "title", "artist", "album", "album_artist", "date",
+                        "genre", "track_number", "disc_number", "composer", "comment"
+                    )}
+                    tags["raw_json"] = json.dumps(
+                        {"status": "unsupported_or_no_mutagen_handler"},
+                        ensure_ascii=False
                     )
 
-                tags = _extract_music_tags(path)
-
-                # Unsupported or unreadable formats:
-                # save an empty snapshot to avoid repeatedly retrying them.
-                if tags is None:
-                    tags = {
-                        key: None
-                        for key in (
-                            "title",
-                            "artist",
-                            "album",
-                            "album_artist",
-                            "date",
-                            "genre",
-                            "track_number",
-                            "disc_number",
-                            "composer",
-                            "comment",
-                        )
-                    }
-                    tags["raw_json"] = "{}"
-
-                if (
-                    not tags.get("title")
-                    or not tags.get("artist")
-                    or not tags.get("album")
-                ):
+                if not tags.get("title") or not tags.get("artist") or not tags.get("album"):
                     missing_basic += 1
 
                 with db() as c:
                     c.execute(
-                        """
-                        INSERT INTO music_metadata
+                        """INSERT INTO music_metadata
+                           (file_id,title,artist,album,album_artist,date,genre,
+                            track_number,disc_number,composer,comment,raw_json,extracted_at)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                           ON CONFLICT(file_id) DO NOTHING""",
                         (
-                            file_id,
-                            title,
-                            artist,
-                            album,
-                            album_artist,
-                            date,
-                            genre,
-                            track_number,
-                            disc_number,
-                            composer,
-                            comment,
-                            raw_json,
-                            extracted_at
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(file_id) DO NOTHING
-                        """,
-                        (
-                            row["id"],
-                            tags.get("title"),
-                            tags.get("artist"),
-                            tags.get("album"),
-                            tags.get("album_artist"),
-                            tags.get("date"),
-                            tags.get("genre"),
-                            tags.get("track_number"),
-                            tags.get("disc_number"),
-                            tags.get("composer"),
-                            tags.get("comment"),
+                            row["id"], tags.get("title"), tags.get("artist"),
+                            tags.get("album"), tags.get("album_artist"),
+                            tags.get("date"), tags.get("genre"),
+                            tags.get("track_number"), tags.get("disc_number"),
+                            tags.get("composer"), tags.get("comment"),
                             tags.get("raw_json", "{}"),
-                            datetime.now(timezone.utc).isoformat(),
+                            datetime.now(timezone.utc).isoformat()
                         )
                     )
-                    c.execute(
-                        "DELETE FROM metadata_failures WHERE file_id = ?",
-                        (row["id"],)
-                    )
-
+                    c.execute("DELETE FROM metadata_failures WHERE file_id=?", (row["id"],))
                 extracted += 1
-
-            except Exception as e:
+            except Exception as exc:
                 errors += 1
-                error_type = type(e).__name__
-                error_message = str(e)[:2000]
                 with db() as c:
                     c.execute(
-                        """
-                        INSERT INTO metadata_failures
-                          (file_id, error_type, error_message, failed_at, attempts)
-                        VALUES (?, ?, ?, ?, 1)
-                        ON CONFLICT(file_id) DO UPDATE SET
-                          error_type=excluded.error_type,
-                          error_message=excluded.error_message,
-                          failed_at=excluded.failed_at,
-                          attempts=metadata_failures.attempts + 1
-                        """,
-                        (row["id"], error_type, error_message,
+                        """INSERT INTO metadata_failures
+                           (file_id,error_type,error_message,failed_at,attempts)
+                           VALUES(?,?,?,?,1)
+                           ON CONFLICT(file_id) DO UPDATE SET
+                             error_type=excluded.error_type,
+                             error_message=excluded.error_message,
+                             failed_at=excluded.failed_at,
+                             attempts=metadata_failures.attempts+1""",
+                        (row["id"], type(exc).__name__, str(exc)[:2000],
                          datetime.now(timezone.utc).isoformat())
                     )
                 if errors <= 5:
                     print(
-                        f"[Metadata] Failed: {path} | "
-                        f"{error_type}: {error_message}",
+                        f"[Metadata] Failed: {path} | {type(exc).__name__}: {exc}",
                         flush=True
                     )
 
             processed += 1
-
-            now_mono = time.monotonic()
-
-            if (
-                processed % 25 == 0
-                or now_mono - last_update >= 2
-                or processed == total
-            ):
-                with db() as c:
-                    c.execute(
-                        """
-                        UPDATE metadata_jobs
-                        SET processed = ?,
-                            extracted = ?,
-                            missing_basic = ?,
-                            errors = ?,
-                            current_path = ?
-                        WHERE id = ?
-                        """,
-                        (
-                            processed,
-                            extracted,
-                            missing_basic,
-                            errors,
-                            current_path[:1500],
-                            job_id,
-                        )
-                    )
-
-                last_update = now_mono
+            with db() as c:
+                c.execute(
+                    """UPDATE metadata_jobs
+                       SET processed=?,extracted=?,missing_basic=?,errors=?,current_path=?
+                       WHERE id=?""",
+                    (processed, extracted, missing_basic, errors, current_path[:1500], job_id)
+                )
+            time.sleep(0.5)
+            if processed % 20 == 0 and processed < total:
+                for _ in range(5):
+                    _metadata_pause_checkpoint(job_id)
+                    time.sleep(1)
 
         finished = datetime.now(timezone.utc).isoformat()
-
-        status = (
-            "completed_with_errors"
-            if errors
-            else "completed"
-        )
-
+        status = "completed_with_errors" if errors else "completed"
         message = (
-            f"标签读取完成：处理 {processed} 个，"
-            f"成功 {extracted} 个，"
-            f"基础标签缺失 {missing_basic} 个，"
-            f"错误 {errors} 个"
+            f"标签读取完成：处理 {processed} 个，成功 {extracted} 个，"
+            f"基础标签缺失 {missing_basic} 个，错误 {errors} 个"
         )
-
         with db() as c:
             c.execute(
-                """
-                UPDATE metadata_jobs
-                SET finished_at = ?,
-                    status = ?,
-                    processed = ?,
-                    extracted = ?,
-                    missing_basic = ?,
-                    errors = ?,
-                    current_path = NULL,
-                    message = ?
-                WHERE id = ?
-                """,
-                (
-                    finished,
-                    status,
-                    processed,
-                    extracted,
-                    missing_basic,
-                    errors,
-                    message,
-                    job_id,
-                )
+                """UPDATE metadata_jobs SET finished_at=?,status=?,processed=?,
+                   extracted=?,missing_basic=?,errors=?,current_path=NULL,message=?
+                   WHERE id=?""",
+                (finished,status,processed,extracted,missing_basic,errors,message,job_id)
             )
-
-    except Exception as e:
+    except Exception as exc:
         with db() as c:
             c.execute(
-                """
-                UPDATE metadata_jobs
-                SET finished_at = ?,
-                    status = 'failed',
-                    processed = ?,
-                    extracted = ?,
-                    missing_basic = ?,
-                    errors = ?,
-                    current_path = NULL,
-                    message = ?
-                WHERE id = ?
-                """,
-                (
-                    datetime.now(timezone.utc).isoformat(),
-                    processed,
-                    extracted,
-                    missing_basic,
-                    errors,
-                    str(e)[:1000],
-                    job_id,
-                )
+                """UPDATE metadata_jobs SET finished_at=?,status='failed',
+                   current_path=NULL,message=? WHERE id=?""",
+                (datetime.now(timezone.utc).isoformat(), str(exc)[:2000], job_id)
             )
-
     finally:
         metadata_lock.release()
 
@@ -978,11 +849,11 @@ def metadata_start(background: BackgroundTasks):
                 "没有尚未提取标签的在线音乐文件"
             )
 
-    sample_count = min(count, 100)
+    sample_count = min(count, 20)
 
     background.add_task(
         run_metadata_scan,
-        100
+        20
     )
 
     return {
@@ -995,54 +866,34 @@ def metadata_start(background: BackgroundTasks):
 
 @app.post("/api/metadata/retry-failed")
 def metadata_retry_failed(background: BackgroundTasks):
-    """Explicitly requeue previously failed files, up to the normal 100-file batch."""
+    """Retry a fixed snapshot of failed IDs; do not clear failures before success."""
     if metadata_lock.locked():
         raise HTTPException(409, "音乐标签提取任务已经在运行")
-
     try:
         import mutagen  # noqa: F401
     except ImportError:
-        raise HTTPException(
-            503,
-            "缺少 Mutagen 依赖，请在 requirements.txt 添加 mutagen==1.47.0 后重新构建"
-        )
+        raise HTTPException(503, "缺少 Mutagen 依赖，请重新构建应用镜像")
 
     exclusion_sql, exclusion_args = _metadata_exclusion_sql("f.path")
     with db() as c:
-        failed_count = c.execute(
-            f"""
-            SELECT COUNT(*)
-            FROM metadata_failures mf
-            JOIN media_files f ON f.id = mf.file_id
-            LEFT JOIN music_metadata m ON m.file_id = f.id
-            WHERE f.media_type='music' AND f.status='online'
-              AND m.file_id IS NULL AND {exclusion_sql}
-            """,
+        rows = c.execute(
+            f"""SELECT f.id FROM metadata_failures mf
+                JOIN media_files f ON f.id=mf.file_id
+                LEFT JOIN music_metadata m ON m.file_id=f.id
+                WHERE f.media_type='music' AND f.status='online'
+                  AND m.file_id IS NULL AND {exclusion_sql}
+                ORDER BY mf.failed_at,f.id LIMIT 20""",
             exclusion_args
-        ).fetchone()[0]
-        if not failed_count:
-            raise HTTPException(400, "没有可重试的标签读取失败文件")
+        ).fetchall()
+        retry_ids = [int(row["id"]) for row in rows]
 
-        c.execute(
-            f"""
-            DELETE FROM metadata_failures
-            WHERE file_id IN (
-              SELECT f.id FROM media_files f
-              JOIN metadata_failures mf ON mf.file_id=f.id
-              LEFT JOIN music_metadata m ON m.file_id=f.id
-              WHERE f.media_type='music' AND f.status='online'
-                AND m.file_id IS NULL AND {exclusion_sql}
-            )
-            """,
-            exclusion_args
-        )
-
-    batch_count = min(failed_count, 100)
-    background.add_task(run_metadata_scan, 100)
+    if not retry_ids:
+        raise HTTPException(400, "没有可重试的标签读取失败文件")
+    background.add_task(run_metadata_scan, 20, retry_ids)
     return {
         "accepted": True,
-        "total": batch_count,
-        "message": f"已重新加入 {batch_count} 个失败文件；本次最多重试100个"
+        "total": len(retry_ids),
+        "message": f"已提交 {len(retry_ids)} 个指定失败文件的重试；成功后才清除对应失败记录"
     }
 
 
@@ -1605,7 +1456,7 @@ HTML = r'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta n
 <div class="grid"><div class="card"><div class="muted">已索引文件</div><div class="num" id="files">—</div></div><div class="card"><div class="muted">占用空间</div><div class="num" id="bytes">—</div></div><div class="card"><div class="muted">重复文件组</div><div class="num" id="dups">—</div></div><div class="card"><div class="muted">扫描源</div><div class="num" id="sourcesN">—</div></div></div>
 <div class="card"><h3>添加扫描源</h3><div class="muted">只能添加容器已挂载根目录下的路径。请使用容器内路径，例如 /media/disk1/Music。</div><div class="row"><input id="name" placeholder="目录名称"><input id="path" style="min-width:280px;flex:1" placeholder="/media/disk1/Music"><select id="type"><option value="auto">自动识别</option><option value="music">音乐</option><option value="video">视频</option><option value="mixed">混合</option></select><button type="button" id="addSourceBtn" onclick="addSource()">添加</button></div><div id="roots" class="muted"></div></div>
 <div class="card"><div class="row" style="justify-content:space-between"><h3>扫描源</h3><button type="button" onclick="scanAll()">扫描全部启用目录</button></div><div id="sources">加载中…</div></div>
-<div class="card"><div class="row" style="justify-content:space-between"><h3>音乐标签分析</h3><div class="row"><button type="button" onclick="startMetadata()" id="metadataBtn">抽样提取100首</button><button type="button" class="secondary" onclick="retryMetadata()" id="metadataRetryBtn">重试失败文件</button></div></div><div class="muted" id="metadataStatus">尚未提取标签。此操作只读取文件内嵌标签，不修改原始音乐文件。</div><div class="grid" style="margin-top:10px"><div><div class="muted">音乐文件</div><b id="metaTotal">—</b></div><div><div class="muted">已提取</div><b id="metaDone">—</b></div><div><div class="muted">缺少标题/艺术家/专辑</div><b id="metaMissing">—</b></div><div><div class="muted">读取错误</div><b id="metaErrors">—</b></div></div><div id="metaQuality" style="margin-top:12px"></div><div class="muted" id="metaCurrent" style="margin-top:8px;word-break:break-all"></div></div>
+<div class="card"><div class="row" style="justify-content:space-between"><h3>音乐标签分析</h3><div class="row"><button type="button" onclick="startMetadata()" id="metadataBtn">抽样提取20首</button><button type="button" class="secondary" onclick="retryMetadata()" id="metadataRetryBtn">重试失败文件</button></div></div><div class="muted" id="metadataStatus">尚未提取标签。此操作只读取文件内嵌标签，不修改原始音乐文件。</div><div class="grid" style="margin-top:10px"><div><div class="muted">音乐文件</div><b id="metaTotal">—</b></div><div><div class="muted">已提取</div><b id="metaDone">—</b></div><div><div class="muted">缺少标题/艺术家/专辑</div><b id="metaMissing">—</b></div><div><div class="muted">读取错误</div><b id="metaErrors">—</b></div></div><div id="metaQuality" style="margin-top:12px"></div><div class="muted" id="metaCurrent" style="margin-top:8px;word-break:break-all"></div></div>
 <div class="card"><div class="row" style="justify-content:space-between"><h3>CUE 曲目解析</h3><button type="button" onclick="startCue()" id="cueBtn">解析已索引 CUE</button></div><div class="muted" id="cueStatus">尚未解析 CUE。只读取 CUE 文本，不修改 CUE 或音频文件。</div><div class="grid" style="margin-top:10px"><div><div class="muted">CUE 文件</div><b id="cueFiles">—</b></div><div><div class="muted">已解析</div><b id="cueParsed">—</b></div><div><div class="muted">逻辑曲目</div><b id="cueTracks">—</b></div><div><div class="muted">已关联音频</div><b id="cueLinked">—</b></div><div><div class="muted">未关联</div><b id="cueUnresolved">—</b></div><div><div class="muted">解析错误</div><b id="cueErrors">—</b></div></div><div class="muted" id="cueCurrent" style="margin-top:8px;word-break:break-all"></div><div id="cueTrackList" style="margin-top:12px;overflow:auto"></div></div>
 <div class="card"><div class="row" style="justify-content:space-between"><h3>文件清单</h3><div><input id="q" placeholder="搜索文件名或路径"><select id="filter"><option value="">全部类型</option><option value="music">音乐</option><option value="video">视频</option><option value="image">图片</option><option value="other">其他</option></select><button type="button" class="secondary" onclick="loadFiles()">搜索</button></div></div><div style="overflow:auto"><table><thead><tr><th>文件</th><th>类型</th><th>大小</th><th>状态</th></tr></thead><tbody id="fileRows"></tbody></table></div></div>
 <div class="card"><h3>操作与安全说明</h3><p class="muted">扫描只读取文件，不移动、不重命名、不修改标签。默认扫描不计算完整 SHA256；确认初次扫描结果后，可单独启动哈希计算。扫描源离线或扫描出现错误时，不会把未发现的文件直接标记为删除。</p><button type="button" class="secondary" onclick="hashMissing()">计算缺失 SHA256</button><button type="button" class="secondary" onclick="loadAll()">刷新数据</button><span id="msg" class="muted"></span></div>
@@ -1665,7 +1516,7 @@ async function loadMetadata(){
 }
 async function startMetadata() {
     if (!confirm(
-        '本次从尚未提取标签的音乐中抽取最多100首。' +
+        '本次从尚未提取标签的音乐中抽取最多20首。' +
         '只读取内嵌标签，不修改原始音乐文件。确定开始吗？'
     )) return;
 
@@ -1683,7 +1534,7 @@ async function startMetadata() {
 async function retryMetadata() {
     const failed = Number((await api('/api/metadata/summary')).failed || 0);
     if (!failed) { alert('当前没有可重试的失败文件。'); return; }
-    if (!confirm(`将清除 ${failed} 个文件的失败标记，并重新尝试读取（每批最多100个）。继续吗？`)) return;
+    if (!confirm(`将按失败时间顺序重试最多20个文件，失败记录保留，成功后才清除。继续吗？`)) return;
     try {
         const d = await api('/api/metadata/retry-failed', { method: 'POST' });
         $('metadataStatus').textContent = d.message;
