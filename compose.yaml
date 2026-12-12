@@ -1,5 +1,6 @@
 services:
   media-manager:
+    image: media-manager:latest
     build:
       context: .
     container_name: media-manager
