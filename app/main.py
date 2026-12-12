@@ -864,6 +864,22 @@ def metadata_start(background: BackgroundTasks):
 
 
 
+@app.post("/api/metadata/pause")
+def metadata_pause():
+    if not metadata_lock.locked():
+        raise HTTPException(409, "当前没有运行中的标签提取任务")
+    metadata_resume_event.clear()
+    return {"accepted": True, "message": "已请求暂停；当前文件处理完成后暂停"}
+
+
+@app.post("/api/metadata/resume")
+def metadata_resume():
+    if not metadata_lock.locked():
+        raise HTTPException(409, "当前没有可继续的标签提取任务")
+    metadata_resume_event.set()
+    return {"accepted": True, "message": "已请求继续标签提取任务"}
+
+
 @app.post("/api/metadata/retry-failed")
 def metadata_retry_failed(background: BackgroundTasks):
     """Retry a fixed snapshot of failed IDs; do not clear failures before success."""
@@ -1456,7 +1472,7 @@ HTML = r'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta n
 <div class="grid"><div class="card"><div class="muted">已索引文件</div><div class="num" id="files">—</div></div><div class="card"><div class="muted">占用空间</div><div class="num" id="bytes">—</div></div><div class="card"><div class="muted">重复文件组</div><div class="num" id="dups">—</div></div><div class="card"><div class="muted">扫描源</div><div class="num" id="sourcesN">—</div></div></div>
 <div class="card"><h3>添加扫描源</h3><div class="muted">只能添加容器已挂载根目录下的路径。请使用容器内路径，例如 /media/disk1/Music。</div><div class="row"><input id="name" placeholder="目录名称"><input id="path" style="min-width:280px;flex:1" placeholder="/media/disk1/Music"><select id="type"><option value="auto">自动识别</option><option value="music">音乐</option><option value="video">视频</option><option value="mixed">混合</option></select><button type="button" id="addSourceBtn" onclick="addSource()">添加</button></div><div id="roots" class="muted"></div></div>
 <div class="card"><div class="row" style="justify-content:space-between"><h3>扫描源</h3><button type="button" onclick="scanAll()">扫描全部启用目录</button></div><div id="sources">加载中…</div></div>
-<div class="card"><div class="row" style="justify-content:space-between"><h3>音乐标签分析</h3><div class="row"><button type="button" onclick="startMetadata()" id="metadataBtn">抽样提取20首</button><button type="button" class="secondary" onclick="retryMetadata()" id="metadataRetryBtn">重试失败文件</button></div></div><div class="muted" id="metadataStatus">尚未提取标签。此操作只读取文件内嵌标签，不修改原始音乐文件。</div><div class="grid" style="margin-top:10px"><div><div class="muted">音乐文件</div><b id="metaTotal">—</b></div><div><div class="muted">已提取</div><b id="metaDone">—</b></div><div><div class="muted">缺少标题/艺术家/专辑</div><b id="metaMissing">—</b></div><div><div class="muted">读取错误</div><b id="metaErrors">—</b></div></div><div id="metaQuality" style="margin-top:12px"></div><div class="muted" id="metaCurrent" style="margin-top:8px;word-break:break-all"></div></div>
+<div class="card"><div class="row" style="justify-content:space-between"><h3>音乐标签分析</h3><div class="row"><button type="button" onclick="startMetadata()" id="metadataBtn">抽样提取20首</button><button type="button" class="secondary" onclick="retryMetadata()" id="metadataRetryBtn">重试失败文件</button><button type="button" class="secondary" onclick="pauseMetadata()" id="metadataPauseBtn" disabled>暂停</button><button type="button" class="secondary" onclick="resumeMetadata()" id="metadataResumeBtn" disabled>继续</button></div></div><div class="muted" id="metadataStatus">尚未提取标签。此操作只读取文件内嵌标签，不修改原始音乐文件。</div><div class="grid" style="margin-top:10px"><div><div class="muted">音乐文件</div><b id="metaTotal">—</b></div><div><div class="muted">已提取</div><b id="metaDone">—</b></div><div><div class="muted">缺少标题/艺术家/专辑</div><b id="metaMissing">—</b></div><div><div class="muted">读取错误</div><b id="metaErrors">—</b></div></div><div id="metaQuality" style="margin-top:12px"></div><div class="muted" id="metaCurrent" style="margin-top:8px;word-break:break-all"></div></div>
 <div class="card"><div class="row" style="justify-content:space-between"><h3>CUE 曲目解析</h3><button type="button" onclick="startCue()" id="cueBtn">解析已索引 CUE</button></div><div class="muted" id="cueStatus">尚未解析 CUE。只读取 CUE 文本，不修改 CUE 或音频文件。</div><div class="grid" style="margin-top:10px"><div><div class="muted">CUE 文件</div><b id="cueFiles">—</b></div><div><div class="muted">已解析</div><b id="cueParsed">—</b></div><div><div class="muted">逻辑曲目</div><b id="cueTracks">—</b></div><div><div class="muted">已关联音频</div><b id="cueLinked">—</b></div><div><div class="muted">未关联</div><b id="cueUnresolved">—</b></div><div><div class="muted">解析错误</div><b id="cueErrors">—</b></div></div><div class="muted" id="cueCurrent" style="margin-top:8px;word-break:break-all"></div><div id="cueTrackList" style="margin-top:12px;overflow:auto"></div></div>
 <div class="card"><div class="row" style="justify-content:space-between"><h3>文件清单</h3><div><input id="q" placeholder="搜索文件名或路径"><select id="filter"><option value="">全部类型</option><option value="music">音乐</option><option value="video">视频</option><option value="image">图片</option><option value="other">其他</option></select><button type="button" class="secondary" onclick="loadFiles()">搜索</button></div></div><div style="overflow:auto"><table><thead><tr><th>文件</th><th>类型</th><th>大小</th><th>状态</th></tr></thead><tbody id="fileRows"></tbody></table></div></div>
 <div class="card"><h3>操作与安全说明</h3><p class="muted">扫描只读取文件，不移动、不重命名、不修改标签。默认扫描不计算完整 SHA256；确认初次扫描结果后，可单独启动哈希计算。扫描源离线或扫描出现错误时，不会把未发现的文件直接标记为删除。</p><button type="button" class="secondary" onclick="hashMissing()">计算缺失 SHA256</button><button type="button" class="secondary" onclick="loadAll()">刷新数据</button><span id="msg" class="muted"></span></div>
@@ -1510,7 +1526,7 @@ async function loadMetadata(){
  const fields=[['标题',sm.missing_title],['艺术家',sm.missing_artist],['专辑',sm.missing_album],['专辑艺术家',sm.missing_album_artist],['作曲家',sm.missing_composer],['流派',sm.missing_genre],['年份/日期',sm.missing_date],['音轨号',sm.missing_track_number],['碟片号',sm.missing_disc_number]];
  const combos=(sm.combinations||[]).map(x=>`<tr><td>${esc(x.label)}</td><td style="text-align:right">${Number(x.count).toLocaleString()}</td></tr>`).join('');
  $('metaQuality').innerHTML=`<h4 style="margin:8px 0">基础标签完整度（按已成功提取 ${sm.extracted.toLocaleString()} 个统计）</h4><div class="muted">三项完整：${(sm.complete_basic||0).toLocaleString()} · 至少缺一项：${sm.missing_basic.toLocaleString()} · 尚未提取：${sm.not_extracted.toLocaleString()}</div><div style="overflow:auto"><table><thead><tr><th>字段</th><th style="text-align:right">缺失数量</th></tr></thead><tbody>${fields.map(x=>`<tr><td>缺少${x[0]}</td><td style="text-align:right">${Number(x[1]||0).toLocaleString()}</td></tr>`).join('')}</tbody></table></div><h4 style="margin:12px 0 6px">标题 / 艺术家 / 专辑缺失组合</h4><div style="overflow:auto"><table><thead><tr><th>组合</th><th style="text-align:right">文件数</th></tr></thead><tbody>${combos}</tbody></table></div>`;
- let running=st.status==='running';$('metadataBtn').disabled=running;$('metadataRetryBtn').disabled=running||(sm.failed||0)===0;$('metadataRetryBtn').textContent=`重试失败文件（${sm.failed||0}）`;
+ let running=['running','paused'].includes(st.status);$('metadataBtn').disabled=running;$('metadataPauseBtn').disabled=st.status!=='running';$('metadataResumeBtn').disabled=st.status!=='paused';$('metadataRetryBtn').disabled=running||(sm.failed||0)===0;$('metadataRetryBtn').textContent=`重试失败文件（${sm.failed||0}）`;
  $('metadataStatus').textContent=running?`提取中：${st.processed||0}/${st.total||0} · 成功 ${st.extracted||0} · 基础标签缺失 ${st.missing_basic||0} · 错误 ${st.errors||0}`:(st.message||'尚未提取标签');
  $('metaCurrent').textContent=running&&st.current_path?'当前文件：'+st.current_path:'';
 }
@@ -1530,6 +1546,14 @@ async function startMetadata() {
     } catch (e) {
         alert(e.message);
     }
+}
+async function pauseMetadata() {
+    try { const d=await api('/api/metadata/pause',{method:'POST'}); $('metadataStatus').textContent=d.message; await loadMetadata(); }
+    catch(e) { alert(e.message); }
+}
+async function resumeMetadata() {
+    try { const d=await api('/api/metadata/resume',{method:'POST'}); $('metadataStatus').textContent=d.message; await loadMetadata(); }
+    catch(e) { alert(e.message); }
 }
 async function retryMetadata() {
     const failed = Number((await api('/api/metadata/summary')).failed || 0);
